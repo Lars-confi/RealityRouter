@@ -44,7 +44,7 @@ async def lifespan(_app: FastAPI):
 app = FastAPI(
     title="Reality Router",
     description="Intelligent routing system for Language Model requests",
-    version="0.0.9",
+    version="0.0.10",
     lifespan=lifespan,
 )
 

@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import tempfile
 from unittest.mock import AsyncMock, patch
 
@@ -245,3 +246,28 @@ def test_metrics_log_persist_and_malformed_timestamp():
         engine.dispose()
         if os.path.exists(db_path):
             os.unlink(db_path)
+
+def test_version_consistency():
+    """All version sites (plugin.json, app, agent card, dashboard) must agree."""
+    expected = "0.0.10"
+
+    repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    plugin_path = os.path.join(repo_root, ".claude-plugin", "plugin.json")
+    with open(plugin_path, encoding="utf-8") as f:
+        plugin = json.load(f)
+    assert plugin["version"] == expected, f"plugin.json version drifted: {plugin['version']}"
+
+    assert app.version == expected, f"app.version drifted: {app.version}"
+
+    with patch("src.router.core.load_balancer.get_models", return_value=["m1"]), \
+         patch("src.router.core.capability_manager.get_capabilities", return_value={}), \
+         patch.dict(router_core.models, {"m1": {"max_input_tokens": 32768}}, clear=False):
+        card_resp = TestClient(app).get("/.well-known/agent-card.json")
+    assert card_resp.status_code == 200
+    assert card_resp.json()["version"] == expected, "agent-card version drifted"
+
+    dash_resp = TestClient(app).get("/metrics/dashboard")
+    assert dash_resp.status_code == 200
+    match = re.search(r'<span id="current-version">([^<]+)</span>', dash_resp.text)
+    assert match, "current-version span not found on dashboard"
+    assert match.group(1) == expected, f"dashboard version drifted: {match.group(1)}"

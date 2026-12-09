@@ -44,11 +44,14 @@ async def test_sticky_session_natural_lifecycle(base_router):
         assert mock_post.call_count == 3 # Polled all 3 models in the pool
         
         # Verify that the session is now registered in active sessions
-        # The session ID format is: f"zed_{hash(agent_id + first_message)}"
+        # The session ID format is: f"zed_{hash(agent_id + conversation_key + first_message)}"
+        # The conversation key is derived by the router itself (multi-user/chat
+        # isolation), so reuse its helper rather than recomputing the hash.
+        conversation_key = base_router._compute_conversation_key(first_request)
         import hashlib
         import json as json_lib
         first_msg_str = json_lib.dumps(first_turn_payload["messages"][0], sort_keys=True)
-        session_str = f"roo-code-agent-123_{first_msg_str}"
+        session_str = f"roo-code-agent-123_{conversation_key}_{first_msg_str}"
         session_hash = hashlib.sha256(session_str.encode("utf-8")).hexdigest()
         session_id = f"zed_{session_hash}"
         

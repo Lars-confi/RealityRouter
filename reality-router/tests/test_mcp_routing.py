@@ -21,6 +21,11 @@ def mock_router():
         mock_settings.reality_check_token = None
         mock_settings.reality_check_provider = None
         mock_settings.enable_auto_discovery = False
+        # Deterministic conversation scoping: plain strings, not MagicMocks, so
+        # the conversation-key hash is stable across calls (the production
+        # get_settings() is lru-cached the same way).
+        mock_settings.snap_url = mock_settings.reality_routing_url
+        mock_settings.ladder_url = mock_settings.reality_rerouting_url
         mock_get_settings.return_value = mock_settings
 
         # Make the mocked DB return empty list for recent logs by default
@@ -125,7 +130,8 @@ async def test_sticky_routing(mock_router):
     import json
 
     first_msg_str = json.dumps(request.parameters["messages"][0], sort_keys=True)
-    session_str = f"test_agent_{first_msg_str}"
+    conversation_key = mock_router._compute_conversation_key(request)
+    session_str = f"test_agent_{conversation_key}_{first_msg_str}"
     session_hash = hashlib.sha256(session_str.encode("utf-8")).hexdigest()
     session_id = f"zed_{session_hash}"
     import src.router.core as rc
@@ -322,7 +328,10 @@ async def test_integration_reality_check_feedback_loop(mock_router):
     mock_log_entry.reality_check_id = 12345
     mock_log_entry.user_sentiment = None
     mock_log_entry.strategy = "expected_utility"
-    mock_db.query.return_value.filter.return_value.filter.return_value.filter.return_value.order_by.return_value.first.return_value = mock_log_entry
+    # The feedback lookup is conversation-scoped: unrated+success base filters,
+    # then conversation_key, then the previous-turn fingerprint (4 chained
+    # single-criterion filter() calls).
+    mock_db.query.return_value.filter.return_value.filter.return_value.filter.return_value.filter.return_value.order_by.return_value.first.return_value = mock_log_entry
 
     with patch("src.router.core.SessionLocal", return_value=mock_db):
         # Mock the routing request with a happy sentiment

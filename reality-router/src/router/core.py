@@ -393,6 +393,144 @@ class RouterCore:
                 sessions.pop(evicted_id, None)
             timestamps.pop(evicted_id, None)
 
+    def _compute_conversation_key(self, request: RoutingRequest) -> str:
+        """Stable 32-hex conversation scope key so feedback never crosses users/chats.
+
+        An explicit client session (X-Session-ID / X-Conversation-ID surfaced via
+        session_hint) is hashed alone. Otherwise the key mixes scope, a hash of
+        the authorization header, user/session hint, agent_id and the first
+        system/user texts. Raw tokens are never stored.
+        """
+        try:
+            settings = get_settings()
+            routing_url = getattr(settings, "reality_routing_url", None)
+            rerouting_url = getattr(settings, "reality_rerouting_url", None)
+            snap_url = getattr(settings, "snap_url", None)
+            ladder_url = getattr(settings, "ladder_url", None)
+            scope = "|".join(
+                str(u) for u in (routing_url, rerouting_url, snap_url, ladder_url) if u
+            )
+        except Exception:
+            scope = "reality-router"
+        messages = (request.parameters or {}).get("messages") or []
+        first_system = ""
+        first_user = ""
+        for msg in messages:
+            if not isinstance(msg, dict):
+                continue
+            content = msg.get("content", "")
+            if isinstance(content, list):
+                content = " ".join(
+                    str(b.get("text", "")) for b in content if isinstance(b, dict) and "text" in b
+                )
+            role = msg.get("role")
+            if role == "system" and not first_system:
+                first_system = str(content)[:200].strip()
+            elif role == "user" and not first_user:
+                first_user = str(content)[:200].strip()
+            if first_system and first_user:
+                break
+
+        auth_hash = ""
+        if request.authorization:
+            auth_hash = hashlib.sha256(
+                request.authorization.encode("utf-8")
+            ).hexdigest()[:16]
+
+        explicit_session = getattr(request, "session_hint", None)
+        parts = [scope, auth_hash, explicit_session or "", request.agent_id or "default",
+                 first_system, first_user]
+        joined = "\x1f".join(str(p) for p in parts)
+        return hashlib.sha256(joined.encode("utf-8")).hexdigest()[:32]
+
+    @staticmethod
+    def _compute_response_fingerprint(response: Any) -> Optional[str]:
+        """32-hex fingerprint of an assistant turn's normalized text + tool calls."""
+        if not isinstance(response, dict):
+            return None
+        text = (response.get("text") or "").strip()
+        tool_calls = []
+        for tc in response.get("tool_calls") or []:
+            if not isinstance(tc, dict):
+                continue
+            tc_id = str(tc.get("id") or "")
+            if "__thought__" in tc_id:
+                tc_id = tc_id.split("__thought__")[0]
+            fn = tc.get("function") or {}
+            fn_name = fn.get("name") if isinstance(fn, dict) else None
+            tool_calls.append((tc_id, fn_name))
+        if not text and not tool_calls:
+            return None
+        normalized = json.dumps(
+            {"text": text, "tool_calls": [list(t) for t in tool_calls]},
+            sort_keys=True,
+            default=str,
+        )
+        return hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:32]
+
+    @staticmethod
+    def _extract_prev_turn_fingerprint(request: RoutingRequest) -> Optional[str]:
+        """Fingerprint of the last assistant message already in the request, if any."""
+        messages = (request.parameters or {}).get("messages") or []
+        for msg in reversed(messages):
+            if isinstance(msg, dict) and msg.get("role") == "assistant":
+                content = msg.get("content", "")
+                if isinstance(content, list):
+                    content = "".join(
+                        str(b.get("text", "")) for b in content if isinstance(b, dict) and b.get("type") == "text"
+                    )
+                return RouterCore._compute_response_fingerprint(
+                    {"text": str(content or ""), "tool_calls": msg.get("tool_calls") or []}
+                )
+        return None
+
+    def _find_previous_log(
+        self, db: Session, agent_id: str, conversation_key: str, prev_turn_fingerprint: Optional[str]
+    ) -> Optional[RoutingLog]:
+        """Locate the unrated successful log the sentiment/observation belongs to.
+
+        Lookup order: (conversation_key, fingerprint), then conversation_key,
+        then a unique (agent_id, fingerprint) match. Never falls back to bare
+        agent_id, which would misattribute feedback across users/chats.
+        """
+        def _base_query(db):
+            return (
+                db.query(RoutingLog)
+                .filter(RoutingLog.success.is_(True))
+                .filter(RoutingLog.user_sentiment.is_(None))
+            )
+
+        if conversation_key:
+            if prev_turn_fingerprint:
+                match = (
+                    _base_query(db)
+                    .filter(RoutingLog.conversation_key == conversation_key)
+                    .filter(RoutingLog.turn_fingerprint == prev_turn_fingerprint)
+                    .order_by(RoutingLog.timestamp.desc())
+                    .first()
+                )
+                if match:
+                    return match
+            match = (
+                _base_query(db)
+                .filter(RoutingLog.conversation_key == conversation_key)
+                .order_by(RoutingLog.timestamp.desc())
+                .first()
+            )
+            if match:
+                return match
+        if prev_turn_fingerprint:
+            matches = (
+                _base_query(db)
+                .filter(RoutingLog.agent_id == agent_id)
+                .filter(RoutingLog.turn_fingerprint == prev_turn_fingerprint)
+                .order_by(RoutingLog.timestamp.desc())
+                .all()
+            )
+            if len(matches) == 1:
+                return matches[0]
+        return None
+
     def _discover_openai_compatible(
         self,
         *,
@@ -2433,6 +2571,8 @@ class RouterCore:
                 query=request.query,
                 strategy=log_strategy,
                 agent_id=request.agent_id or "default",
+                conversation_key=self._compute_conversation_key(request),
+                turn_fingerprint=self._compute_response_fingerprint(response),
                 response_text=response.get("text", ""),
                 prompt_tokens=prompt_tokens,
                 completion_tokens=completion_tokens,
@@ -2633,18 +2773,19 @@ class RouterCore:
             return "indeterminate"
 
     async def _send_observation_feedback(
-        self, obs_state: str, session_id: str, db: Session, strategy: str
+        self,
+        obs_state: str,
+        session_id: str,
+        db: Session,
+        strategy: str,
+        conversation_key: Optional[str] = None,
+        prev_turn_fingerprint: Optional[str] = None,
     ):
         """Automatically send ground-truth feedback to RealitySignal for tool observation outcomes."""
         try:
             settings = get_settings()
-            last_log = (
-                db.query(RoutingLog)
-                .filter(RoutingLog.agent_id == session_id)
-                .filter(RoutingLog.success.is_(True))
-                .filter(RoutingLog.user_sentiment.is_(None))
-                .order_by(RoutingLog.timestamp.desc())
-                .first()
+            last_log = self._find_previous_log(
+                db, session_id, conversation_key, prev_turn_fingerprint
             )
 
             if last_log:
@@ -2746,6 +2887,8 @@ class RouterCore:
         )
 
         session_id = request.agent_id or "default"
+        conversation_key = self._compute_conversation_key(request)
+        prev_turn_fingerprint = self._extract_prev_turn_fingerprint(request)
         obs_state = "unknown"
         if (
             request.parameters
@@ -2756,7 +2899,7 @@ class RouterCore:
             messages = request.parameters.get("messages", [])
             obs_state = classify_observation(messages)
             if obs_state != "unknown":
-                self.trajectory_tracker.record_observation(obs_state, session_id)
+                self.trajectory_tracker.record_observation(obs_state, conversation_key)
                 logger.info(
                     f"Classified observation for session {session_id}: {obs_state}"
                 )
@@ -2764,7 +2907,14 @@ class RouterCore:
         db = SessionLocal()
         try:
             if obs_state != "unknown":
-                await self._send_observation_feedback(obs_state, session_id, db, strategy)
+                await self._send_observation_feedback(
+                    obs_state,
+                    session_id,
+                    db,
+                    strategy,
+                    conversation_key=conversation_key,
+                    prev_turn_fingerprint=prev_turn_fingerprint,
+                )
             # Language detection and keyword translation in background
             async def check_language_and_translate():
                 try:
@@ -2844,7 +2994,7 @@ class RouterCore:
                 first_msg_str = json.dumps(
                     request.parameters["messages"][0], sort_keys=True
                 )
-                session_str = f"{request.agent_id}_{first_msg_str}"
+                session_str = f"{request.agent_id}_{conversation_key}_{first_msg_str}"
                 session_hash = hashlib.sha256(session_str.encode("utf-8")).hexdigest()
                 session_id = f"zed_{session_hash}"
 
@@ -2893,13 +3043,11 @@ class RouterCore:
 
             if sentiment in ["happy", "unhappy"]:
                 try:
-                    last_log = (
-                        db.query(RoutingLog)
-                        .filter(RoutingLog.agent_id == (request.agent_id or "default"))
-                        .filter(RoutingLog.success.is_(True))
-                        .filter(RoutingLog.user_sentiment.is_(None))
-                        .order_by(RoutingLog.timestamp.desc())
-                        .first()
+                    last_log = self._find_previous_log(
+                        db,
+                        request.agent_id or "default",
+                        conversation_key,
+                        prev_turn_fingerprint,
                     )
 
                     if last_log:
@@ -4031,7 +4179,9 @@ class RouterCore:
                         first_msg_str = json.dumps(
                             request.parameters["messages"][0], sort_keys=True
                         )
-                        session_str = f"{request.agent_id}_{first_msg_str}"
+                        session_str = (
+                            f"{request.agent_id}_{conversation_key}_{first_msg_str}"
+                        )
                         session_hash = hashlib.sha256(session_str.encode("utf-8")).hexdigest()
                         s_id = f"zed_{session_hash}"
                         self._set_active_session(s_id, decision.model_id)
@@ -4134,6 +4284,7 @@ class ChatCompletionRequest(BaseModel):
     frequency_penalty: Optional[float] = 0.0
     stop: Optional[Union[str, List[str]]] = None
     response_format: Optional[Dict[str, Any]] = None
+    user: Optional[str] = None
 
 
 class CompletionRequest(BaseModel):
@@ -4148,6 +4299,7 @@ class CompletionRequest(BaseModel):
     n: Optional[int] = 1
     logprobs: Optional[int] = None
     stop: Optional[Union[str, List[str]]] = None
+    user: Optional[str] = None
 
 
 class ChatCompletionResponse(BaseModel):
@@ -4315,6 +4467,21 @@ def _anthropic_query_text(messages: List[Dict[str, Any]]) -> str:
             if text:
                 return text
     return ""
+
+
+def _extract_session_hint(fastapi_request: Request, user: Optional[str] = None) -> Optional[str]:
+    """Client-side conversation/session identity for feedback isolation.
+
+    Precedence: X-Session-ID / X-Conversation-ID headers, then the OpenAI
+    `user` field, then Anthropic `metadata.user_id`.
+    """
+    for header in ("X-Session-ID", "X-Conversation-ID"):
+        val = fastapi_request.headers.get(header)
+        if val:
+            return str(val)
+    if user:
+        return str(user)
+    return None
 
 
 def _anthropic_response_from_routing(adapter, routing_rsp, tool_name_mapping):
@@ -4492,6 +4659,10 @@ async def anthropic_messages(
             ),
             parameters=parameters,
             authorization=Authorization,
+            session_hint=_extract_session_hint(
+                fastapi_request,
+                user=(body.get("metadata") or {}).get("user_id"),
+            ),
         )
 
         core = router_core
@@ -4588,8 +4759,9 @@ async def chat_completions(
             # to every provider as if the client had set them, and GPT-5
             # family models reject them -- so those models failed on every
             # request and the router fell through to its next choice.
-            parameters=request.model_dump(exclude={"agent_id"}, exclude_unset=True),
+            parameters=request.model_dump(exclude={"agent_id", "user"}, exclude_unset=True),
             authorization=Authorization,
+            session_hint=_extract_session_hint(fastapi_request, user=request.user),
         )
 
         # Use the global router_core instance
@@ -4821,9 +4993,12 @@ async def completions(
             # dropping it would silently allow unbounded completions.
             parameters={
                 "max_tokens": 16,
-                **request.model_dump(exclude={"agent_id"}, exclude_unset=True),
+                **request.model_dump(
+                    exclude={"agent_id", "user"}, exclude_unset=True
+                ),
             },
             authorization=Authorization,
+            session_hint=_extract_session_hint(fastapi_request, user=request.user),
         )
 
         core = router_core
@@ -5166,6 +5341,11 @@ async def responses(
             ),
             parameters=params,
             authorization=Authorization,
+            session_hint=_extract_session_hint(
+                fastapi_request,
+                user=(request.metadata or {}).get("user")
+                or getattr(request, "user", None),
+            ),
         )
 
         routing_rsp = await router_core.route_request(routing_req)

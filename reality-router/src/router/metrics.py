@@ -104,6 +104,8 @@ class MetricsCollector:
         second_token_logprob: float = None,
         second_token_top_logprobs: str = None,
         potential_cost: float = None,
+        conversation_key: str = None,
+        turn_fingerprint: str = None,
     ):
         """
         Collect routing metrics and update model performance in database
@@ -138,6 +140,8 @@ class MetricsCollector:
                 second_token_logprob=second_token_logprob,
                 second_token_top_logprobs=second_token_top_logprobs,
                 potential_cost=potential_cost if potential_cost is not None else cost,
+                conversation_key=conversation_key,
+                turn_fingerprint=turn_fingerprint,
             )
 
             db.add(log_entry)
@@ -542,6 +546,8 @@ async def get_metrics_history(limit: int = 100, db: Session = Depends(get_db)):
                 RoutingLog.total_tokens,
                 RoutingLog.strategy,
                 RoutingLog.user_sentiment,
+                RoutingLog.conversation_key,
+                RoutingLog.reality_check_id,
             )
             .order_by(RoutingLog.timestamp.desc(), RoutingLog.id.desc())
             .limit(capped_limit)
@@ -565,6 +571,8 @@ async def get_metrics_history(limit: int = 100, db: Session = Depends(get_db)):
                 "total_tokens": r.total_tokens or 0,
                 "strategy": r.strategy,
                 "user_sentiment": r.user_sentiment,
+                "conversation_key": r.conversation_key,
+                "reality_check_id": r.reality_check_id,
             }
             for r in rows
         ]

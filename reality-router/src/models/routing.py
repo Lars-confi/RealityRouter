@@ -16,6 +16,7 @@ class RoutingRequest(BaseModel):
     parameters: Optional[Dict[str, Any]] = None
     authorization: Optional[str] = None
     timestamp: Optional[datetime.datetime] = None
+    session_hint: Optional[str] = None
 
     model_config = ConfigDict(
         json_schema_extra={

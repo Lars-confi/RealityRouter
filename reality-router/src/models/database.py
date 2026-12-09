@@ -64,6 +64,8 @@ class RoutingLog(Base):
     second_token_logprob = Column(Float)
     second_token_top_logprobs = Column(Text)
     potential_cost = Column(Float)
+    conversation_key = Column(String(64))  # Multi-user/chat isolation key (hashed scope)
+    turn_fingerprint = Column(String(64))  # Fingerprint of this turn's assistant output
 
     def __repr__(self):
         return f"<RoutingLog(id={self.id}, model={self.model_name}, timestamp={self.timestamp})>"
@@ -144,9 +146,32 @@ def init_db(target_engine=None):
     except Exception:
         pass
 
+    # Add conversation/turn isolation columns for existing databases
+    try:
+        with active_engine.begin() as conn:
+            conn.execute(
+                text("ALTER TABLE routing_logs ADD COLUMN conversation_key VARCHAR(64)")
+            )
+    except Exception:
+        pass
+
+    try:
+        with active_engine.begin() as conn:
+            conn.execute(
+                text("ALTER TABLE routing_logs ADD COLUMN turn_fingerprint VARCHAR(64)")
+            )
+    except Exception:
+        pass
+
     # Ensure time-window and failure-alert indexes exist (safe & idempotent on existing DBs)
     try:
         with active_engine.begin() as conn:
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_routing_logs_conv_turn_ts "
+                    "ON routing_logs (conversation_key, turn_fingerprint, timestamp)"
+                )
+            )
             conn.execute(
                 text(
                     "CREATE INDEX IF NOT EXISTS ix_routing_logs_timestamp "

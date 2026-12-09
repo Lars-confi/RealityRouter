@@ -397,21 +397,12 @@ class RouterCore:
         """Stable 32-hex conversation scope key so feedback never crosses users/chats.
 
         An explicit client session (X-Session-ID / X-Conversation-ID surfaced via
-        session_hint) is hashed alone. Otherwise the key mixes scope, a hash of
-        the authorization header, user/session hint, agent_id and the first
-        system/user texts. Raw tokens are never stored.
+        session_hint) is hashed alone. Otherwise the key mixes a fixed namespace,
+        a hash of the authorization header, the session/user hint, agent_id and
+        the full first system/user texts (or the raw query when no messages are
+        present, e.g. /v1/completions). Raw tokens are never stored.
         """
-        try:
-            settings = get_settings()
-            routing_url = getattr(settings, "reality_routing_url", None)
-            rerouting_url = getattr(settings, "reality_rerouting_url", None)
-            snap_url = getattr(settings, "snap_url", None)
-            ladder_url = getattr(settings, "ladder_url", None)
-            scope = "|".join(
-                str(u) for u in (routing_url, rerouting_url, snap_url, ladder_url) if u
-            )
-        except Exception:
-            scope = "reality-router"
+        scope = "rr-conv-v1"
         messages = (request.parameters or {}).get("messages") or []
         first_system = ""
         first_user = ""
@@ -425,11 +416,14 @@ class RouterCore:
                 )
             role = msg.get("role")
             if role == "system" and not first_system:
-                first_system = str(content)[:200].strip()
+                first_system = str(content).strip()
             elif role == "user" and not first_user:
-                first_user = str(content)[:200].strip()
+                first_user = str(content).strip()
             if first_system and first_user:
                 break
+        if not messages:
+            # No message history (e.g. /v1/completions): key on the raw query.
+            first_user = (request.query or "").strip()
 
         auth_hash = ""
         if request.authorization:
@@ -500,13 +494,16 @@ class RouterCore:
                 .filter(RoutingLog.user_sentiment.is_(None))
             )
 
+        # Deterministic tie-break: newest timestamp first, then highest id.
+        _order = (RoutingLog.timestamp.desc(), RoutingLog.id.desc())
+
         if conversation_key:
             if prev_turn_fingerprint:
                 match = (
                     _base_query(db)
                     .filter(RoutingLog.conversation_key == conversation_key)
                     .filter(RoutingLog.turn_fingerprint == prev_turn_fingerprint)
-                    .order_by(RoutingLog.timestamp.desc())
+                    .order_by(*_order)
                     .first()
                 )
                 if match:
@@ -514,17 +511,19 @@ class RouterCore:
             match = (
                 _base_query(db)
                 .filter(RoutingLog.conversation_key == conversation_key)
-                .order_by(RoutingLog.timestamp.desc())
+                .order_by(*_order)
                 .first()
             )
             if match:
                 return match
         if prev_turn_fingerprint:
+            # Bounded uniqueness check: never load more than 2 rows.
             matches = (
                 _base_query(db)
                 .filter(RoutingLog.agent_id == agent_id)
                 .filter(RoutingLog.turn_fingerprint == prev_turn_fingerprint)
-                .order_by(RoutingLog.timestamp.desc())
+                .order_by(*_order)
+                .limit(2)
                 .all()
             )
             if len(matches) == 1:
@@ -3923,7 +3922,7 @@ class RouterCore:
 
                         # Check if session has repeated observation failures that require escalation
                         has_repeated_failures = self.trajectory_tracker.should_escalate(
-                            session_id
+                            conversation_key
                         )
 
                         # Tool-Call Short-Circuit:
@@ -3937,7 +3936,7 @@ class RouterCore:
                             logger.info(
                                 f"Model {decision.model_id} produced valid tool call in tool_agent mode. Short-circuiting ladder escalation."
                             )
-                            self.trajectory_tracker.record_tool_call(session_id)
+                            self.trajectory_tracker.record_tool_call(conversation_key)
                         else:
                             # Extract full set of features including logprobs and confidence
                             final_features = self.extract_coding_features(

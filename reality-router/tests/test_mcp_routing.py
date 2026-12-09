@@ -21,11 +21,6 @@ def mock_router():
         mock_settings.reality_check_token = None
         mock_settings.reality_check_provider = None
         mock_settings.enable_auto_discovery = False
-        # Deterministic conversation scoping: plain strings, not MagicMocks, so
-        # the conversation-key hash is stable across calls (the production
-        # get_settings() is lru-cached the same way).
-        mock_settings.snap_url = mock_settings.reality_routing_url
-        mock_settings.ladder_url = mock_settings.reality_rerouting_url
         mock_get_settings.return_value = mock_settings
 
         # Make the mocked DB return empty list for recent logs by default

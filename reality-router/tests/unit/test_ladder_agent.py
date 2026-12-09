@@ -360,13 +360,14 @@ async def test_ladder_repeated_observation_failures_force_escalation(base_router
         },
     )
 
-    # First turn: record 1 failure
+    # First turn: record 1 failure under the conversation key the router uses
     obs = classify_observation(session_messages)
     assert obs == "failure"
-    base_router.trajectory_tracker.record_observation(obs, session_id="test_agent_failures")
+    conversation_key = base_router._compute_conversation_key(request)
+    base_router.trajectory_tracker.record_observation(obs, session_id=conversation_key)
     # Second failure
-    base_router.trajectory_tracker.record_observation("failure", session_id="test_agent_failures")
-    assert base_router.trajectory_tracker.should_escalate("test_agent_failures")
+    base_router.trajectory_tracker.record_observation("failure", session_id=conversation_key)
+    assert base_router.trajectory_tracker.should_escalate(conversation_key)
 
     mock_m1 = AsyncMock()
     mock_m1.forward_request.return_value = {
